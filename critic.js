@@ -1,4 +1,5 @@
 import * as T from 'three';
+import { sphereDistanceToObstacle3D } from './environments/core/colliders.js';
 
 export const DEFAULT_CRITIC_WEIGHTS = {
   groundContact: 0.24,
@@ -25,6 +26,7 @@ const WHEEL_HALF_WIDTH = 0.009;
 const _vA = new T.Vector3();
 const _vB = new T.Vector3();
 const _vTorso = new T.Vector3();
+const _vCrown = new T.Vector3();
 const _vKneeL = new T.Vector3();
 const _vKneeR = new T.Vector3();
 const _vWheelL = new T.Vector3();
@@ -40,18 +42,6 @@ const _yAxis = new T.Vector3(0, 1, 0);
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
-}
-
-function sphereIntersectsBox3(center, radius, box) {
-  const cx = clamp(center.x, box.min.x, box.max.x);
-  const cy = clamp(center.y, box.min.y, box.max.y);
-  const cz = clamp(center.z, box.min.z, box.max.z);
-  const dx = center.x - cx;
-  const dy = center.y - cy;
-  const dz = center.z - cz;
-  const distSq = dx * dx + dy * dy + dz * dz;
-  if (distSq >= radius * radius) return 0;
-  return radius - Math.sqrt(distSq);
 }
 
 export function statusFromScore(score) {
@@ -127,10 +117,12 @@ export function inspectFrameState({
   envId,
 }) {
   robot.updateMatrixWorld(true);
-  const includeSteppable = envId === 'urban-sidewalk' || envId === 'obstacle-park';
+  const includeSteppable =
+    envId === 'urban-sidewalk' || envId === 'obstacle-park' || envId === 'flat-ground';
 
-  // Approximate torso center (0, 0.32, 0) in robot model local frame -> posture local (0, 0.072, 0)
+  // Approximate torso center (0, 0.32, 0) & top drum crown (0, 0.430 max) in posture frame
   _vTorso.set(0, 0.072, 0).applyMatrix4(posture.matrixWorld);
+  _vCrown.set(0, 0.104, 0).applyMatrix4(posture.matrixWorld);
   posture.getWorldQuaternion(_qPosture);
   _vUp.copy(_yAxis).applyQuaternion(_qPosture).normalize();
 
@@ -194,6 +186,7 @@ export function inspectFrameState({
   if (envManager?.obstacles?.length) {
     const bodyProxies = [
       { label: 'Torso', pos: _vTorso, radius: 0.095 },
+      { label: 'Torso', pos: _vCrown, radius: 0.078 },
       { label: 'Left Leg', pos: _vKneeL, radius: 0.036 },
       { label: 'Right Leg', pos: _vKneeR, radius: 0.036 },
       { label: 'Left Wheel', pos: _vWheelL, radius: 0.048, isWheel: true },
@@ -205,7 +198,7 @@ export function inspectFrameState({
         if (obs.steppable && proxy.isWheel && proxy.pos.y - WHEEL_RADIUS >= obs.maxY - 0.032) {
           continue;
         }
-        const pen = sphereIntersectsBox3(proxy.pos, proxy.radius, obs.box);
+        const { penetration: pen, clearance: d } = sphereDistanceToObstacle3D(proxy.pos, proxy.radius, obs);
         if (pen > 0.004) {
           collisions.push({
             bodyPart: proxy.label,
@@ -214,10 +207,6 @@ export function inspectFrameState({
             position: { x: proxy.pos.x, y: proxy.pos.y, z: proxy.pos.z },
           });
         }
-        const cx = clamp(proxy.pos.x, obs.minX, obs.maxX);
-        const cy = clamp(proxy.pos.y, obs.minY, obs.maxY);
-        const cz = clamp(proxy.pos.z, obs.minZ, obs.maxZ);
-        const d = Math.hypot(proxy.pos.x - cx, proxy.pos.y - cy, proxy.pos.z - cz) - proxy.radius;
         if (d < minObstacleClearance) minObstacleClearance = d;
       }
     }
@@ -245,7 +234,9 @@ export function inspectFrameState({
     clearanceR,
     wheelL: { x: _vWheelL.x, y: _vWheelL.y, z: _vWheelL.z, bottomY: wheelBottomL },
     wheelR: { x: _vWheelR.x, y: _vWheelR.y, z: _vWheelR.z, bottomY: wheelBottomR },
-    torso: { x: _vTorso.x, y: _vTorso.y, z: _vTorso.z, bottomY: torsoBottomY },
+    torso: { x: _vTorso.x, y: _vTorso.y, z: _vTorso.z, bottomY: torsoBottomY, topY: _vCrown.y + 0.078 },
+    robotTopY: _vCrown.y + 0.078,
+    crouchM: pose.crouch || 0,
     kneeClearanceL,
     kneeClearanceR,
     comSagittalOffset,
@@ -264,6 +255,221 @@ export function inspectFrameState({
   };
 }
 
+function snapshotRigState(robot, posture, joints) {
+  return {
+    rx: robot.position.x,
+    ry: robot.position.y,
+    rz: robot.position.z,
+    rotY: robot.rotation.y,
+    px: posture.position.x,
+    py: posture.position.y,
+    pz: posture.position.z,
+    pqx: posture.quaternion.x,
+    pqy: posture.quaternion.y,
+    pqz: posture.quaternion.z,
+    pqw: posture.quaternion.w,
+    rollL: joints.rollL?.rotation.z ?? 0,
+    hipL: joints.hipL?.rotation.x ?? 0,
+    kneeL: joints.kneeL?.rotation.x ?? 0,
+    wheelL: joints.wheelL?.rotation.x ?? 0,
+    rollR: joints.rollR?.rotation.z ?? 0,
+    hipR: joints.hipR?.rotation.x ?? 0,
+    kneeR: joints.kneeR?.rotation.x ?? 0,
+    wheelR: joints.wheelR?.rotation.x ?? 0,
+  };
+}
+
+function restoreRigState(robot, posture, joints, snap) {
+  robot.position.set(snap.rx, snap.ry, snap.rz);
+  robot.rotation.y = snap.rotY;
+  posture.position.set(snap.px, snap.py, snap.pz);
+  posture.quaternion.set(snap.pqx, snap.pqy, snap.pqz, snap.pqw);
+  if (joints.rollL) joints.rollL.rotation.z = snap.rollL;
+  if (joints.hipL) joints.hipL.rotation.x = snap.hipL;
+  if (joints.kneeL) joints.kneeL.rotation.x = snap.kneeL;
+  if (joints.wheelL) joints.wheelL.rotation.x = snap.wheelL;
+  if (joints.rollR) joints.rollR.rotation.z = snap.rollR;
+  if (joints.hipR) joints.hipR.rotation.x = snap.hipR;
+  if (joints.kneeR) joints.kneeR.rotation.x = snap.kneeR;
+  if (joints.wheelR) joints.wheelR.rotation.x = snap.wheelR;
+  robot.updateMatrixWorld(true);
+}
+
+function evaluateObstacleContactAtTime(t, { motion, robot, posture, poseRig, joints, envManager, includeSteppable }) {
+  const p = motion.sample(t);
+  const bodyY = typeof p.groundY === 'number'
+    ? p.groundY
+    : envManager
+      ? envManager.sampleTerrain(p.x, p.z, { includeSteppable }).height
+      : 0;
+
+  robot.position.set(p.x, bodyY, p.z);
+  robot.rotation.y = p.yaw;
+  poseRig(posture, p);
+  robot.updateMatrixWorld(true);
+
+  _vTorso.set(0, 0.072, 0).applyMatrix4(posture.matrixWorld);
+  _vCrown.set(0, 0.104, 0).applyMatrix4(posture.matrixWorld);
+  if (joints.kneeL) joints.kneeL.getWorldPosition(_vKneeL);
+  else _vKneeL.copy(_vTorso);
+  if (joints.kneeR) joints.kneeR.getWorldPosition(_vKneeR);
+  else _vKneeR.copy(_vTorso);
+  if (joints.wheelL) joints.wheelL.getWorldPosition(_vWheelL);
+  else _vWheelL.set(p.x, bodyY + WHEEL_RADIUS, p.z);
+  if (joints.wheelR) joints.wheelR.getWorldPosition(_vWheelR);
+  else _vWheelR.set(p.x, bodyY + WHEEL_RADIUS, p.z);
+
+  const bodyProxies = [
+    { label: 'Torso', pos: _vTorso, radius: 0.095 },
+    { label: 'Torso', pos: _vCrown, radius: 0.078 },
+    { label: 'Left Leg', pos: _vKneeL, radius: 0.036 },
+    { label: 'Right Leg', pos: _vKneeR, radius: 0.036 },
+    { label: 'Left Wheel', pos: _vWheelL, radius: 0.048, isWheel: true },
+    { label: 'Right Wheel', pos: _vWheelR, radius: 0.048, isWheel: true },
+  ];
+
+  let maxPenetration = 0;
+  let minClearance = Infinity;
+  let bestHit = null;
+
+  for (const obs of envManager.obstacles) {
+    for (const proxy of bodyProxies) {
+      if (obs.steppable && proxy.isWheel && proxy.pos.y - WHEEL_RADIUS >= obs.maxY - 0.032) {
+        continue;
+      }
+      const { penetration, clearance } = sphereDistanceToObstacle3D(proxy.pos, proxy.radius, obs);
+      if (clearance < minClearance) minClearance = clearance;
+      if (penetration > maxPenetration) {
+        maxPenetration = penetration;
+        bestHit = {
+          bodyPart: proxy.label,
+          obstacleName: obs.name,
+          penetration,
+          position: { x: proxy.pos.x, y: proxy.pos.y, z: proxy.pos.z },
+        };
+      }
+    }
+  }
+
+  return {
+    time: t,
+    pose: { ...p, groundY: bodyY },
+    maxPenetration,
+    minClearance,
+    hit: bestHit,
+  };
+}
+
+/**
+ * Swept dense collision check over [fromTime, toTime] to detect the first obstacle
+ * collision without tunneling, then binary-search to the last safe pre-penetration pose.
+ */
+export function checkSweptCollisionWindow({
+  motion,
+  fromTime = 0,
+  toTime,
+  robot,
+  posture,
+  poseRig,
+  envManager,
+  envId,
+  penetrationThreshold = 0.002,
+}) {
+  if (!motion || !robot || !posture || !poseRig || !envManager?.obstacles?.length) {
+    return null;
+  }
+
+  const totalDur = Math.max(0, motion.duration || 0);
+  const startT = clamp(fromTime, 0, totalDur);
+  const endT = clamp(typeof toTime === 'number' ? toTime : totalDur, startT, totalDur);
+  const spanT = endT - startT;
+  const approxTotalLen = motion.length || Math.max(0.1, totalDur * 0.36);
+  const spanLen = totalDur > 1e-6 ? approxTotalLen * (spanT / totalDur) : approxTotalLen;
+  // Sub-1.4 cm spatial sampling prevents tunneling through thin logs or walls
+  const steps = clamp(Math.ceil(spanLen / 0.014), 4, 360);
+
+  const joints = getRobotJointNodes(robot);
+  const snap = snapshotRigState(robot, posture, joints);
+  const includeSteppable =
+    envId === 'urban-sidewalk' || envId === 'obstacle-park' || envId === 'flat-ground';
+
+  try {
+    let prev = evaluateObstacleContactAtTime(startT, {
+      motion, robot, posture, poseRig, joints, envManager, includeSteppable,
+    });
+
+    if (prev.maxPenetration > penetrationThreshold) {
+      const probeT = steps > 0 ? startT + spanT / steps : endT;
+      const next = evaluateObstacleContactAtTime(probeT, {
+        motion, robot, posture, poseRig, joints, envManager, includeSteppable,
+      });
+      // Stop immediately unless the robot is clearly backing away from the obstacle
+      if (spanT <= 1e-6 || next.maxPenetration >= prev.maxPenetration - 0.0005) {
+        return {
+          collided: true,
+          stopTime: startT,
+          contactTime: startT,
+          obstacleName: prev.hit.obstacleName,
+          bodyPart: prev.hit.bodyPart,
+          penetration: prev.hit.penetration,
+          collisionPoint: prev.hit.position,
+          stopPose: prev.pose,
+        };
+      }
+      prev = next;
+    }
+
+    for (let i = 1; i <= steps; i++) {
+      const t = startT + (spanT * i) / steps;
+      const cur = evaluateObstacleContactAtTime(t, {
+        motion, robot, posture, poseRig, joints, envManager, includeSteppable,
+      });
+      if (cur.maxPenetration > penetrationThreshold) {
+        let lo = prev.time;
+        let hi = cur.time;
+        let safeRes = prev;
+        let contactRes = cur;
+        for (let iter = 0; iter < 10; iter++) {
+          const mid = 0.5 * (lo + hi);
+          const midRes = evaluateObstacleContactAtTime(mid, {
+            motion, robot, posture, poseRig, joints, envManager, includeSteppable,
+          });
+          if (midRes.maxPenetration > penetrationThreshold) {
+            hi = mid;
+            contactRes = midRes;
+          } else {
+            lo = mid;
+            safeRes = midRes;
+          }
+        }
+        return {
+          collided: true,
+          stopTime: safeRes.time,
+          contactTime: contactRes.time,
+          obstacleName: contactRes.hit.obstacleName,
+          bodyPart: contactRes.hit.bodyPart,
+          penetration: contactRes.hit.penetration,
+          collisionPoint: contactRes.hit.position,
+          stopPose: safeRes.pose,
+        };
+      }
+      prev = cur;
+    }
+    return null;
+  } finally {
+    restoreRigState(robot, posture, joints, snap);
+  }
+}
+
+export function detectFirstTrajectoryCollision(params) {
+  if (!params?.motion) return null;
+  return checkSweptCollisionWindow({
+    ...params,
+    fromTime: 0,
+    toTime: params.motion.duration || 0,
+  });
+}
+
 /**
  * Full-trajectory local physical validation engine (Phase 1 & 2).
  */
@@ -275,6 +481,8 @@ export function evaluateMotionSequence({
   envManager,
   envId,
   envMeta,
+  movementMode = 'safe-navigation',
+  collisionEvent = null,
   weights = DEFAULT_CRITIC_WEIGHTS,
 }) {
   if (!motion || !robot || !posture || !poseRig) {
@@ -285,13 +493,19 @@ export function evaluateMotionSequence({
   const savedRobotRotY = robot.rotation.y;
   const joints = getRobotJointNodes(robot);
 
-  const duration = Math.max(0.05, motion.duration || 1);
+  const effectiveCollision =
+    collisionEvent ||
+    motion.collisionEvent ||
+    (movementMode === 'direct-challenge' ? motion.plannedCollision || null : null);
+
+  const duration = Math.max(0.05, motion.duration || 0.05);
   const sampleCount = clamp(Math.round(duration * 22), 36, 96);
   const dt = duration / (sampleCount - 1);
   const frames = [];
 
   try {
-    const includeSteppable = envId === 'urban-sidewalk' || envId === 'obstacle-park';
+    const includeSteppable =
+      envId === 'urban-sidewalk' || envId === 'obstacle-park' || envId === 'flat-ground';
     for (let i = 0; i < sampleCount; i++) {
       const t = (i / (sampleCount - 1)) * duration;
       const p = motion.sample(t);
@@ -339,6 +553,9 @@ export function evaluateMotionSequence({
     maxSlipRatioDelta: 0,
     collisionCount: 0,
     unwalkableFrames: 0,
+    targetReached: !effectiveCollision,
+    interrupted: !!effectiveCollision,
+    blockedByObstacle: effectiveCollision?.obstacleName || null,
   };
 
   let groundPenalty = 0;
@@ -524,7 +741,7 @@ export function evaluateMotionSequence({
       const pitchRate = Math.abs(f.bodyPitchDeg - prevFrame.bodyPitchDeg) / dt;
       const bankRate = Math.abs(f.bankDeg - prevFrame.bankDeg) / dt;
 
-      if (dist > 0.14 || speed > 1.15) {
+      if (dist > Math.max(0.14, 0.95 * dt) || speed > 1.15) {
         continuityPenalty += 18;
         pushIssue(issues, {
           code: 'position-jump',
@@ -678,6 +895,35 @@ export function evaluateMotionSequence({
 
   stats.avgSlopeDeg = slopeSum / frames.length;
 
+  // Direct Challenge interruption / blocked-path event (never report collision interruption as success)
+  if (effectiveCollision) {
+    stats.collisionCount = Math.max(stats.collisionCount, 1);
+    stats.targetReached = false;
+    stats.interrupted = true;
+    collisionPenalty = Math.max(collisionPenalty + 55, 62);
+    const colTime = clamp(effectiveCollision.contactTime ?? effectiveCollision.stopTime ?? duration, 0, duration);
+    const tgtText = effectiveCollision.target
+      ? `(${effectiveCollision.target.x.toFixed(2)}, ${effectiveCollision.target.z.toFixed(2)})`
+      : '设定目标';
+    pushIssue(issues, {
+      code: 'direct-challenge-collision',
+      title: `直接挑战碰撞中止 · 被 ${effectiveCollision.obstacleName} 阻挡`,
+      severity: 'Critical',
+      category: 'Collision Avoidance',
+      time: colTime,
+      bodyPart: effectiveCollision.bodyPart || 'Torso',
+      targetName: effectiveCollision.obstacleName,
+      position: effectiveCollision.collisionPoint || {
+        x: frames[frames.length - 1].pose.x,
+        y: frames[frames.length - 1].groundC.height + 0.1,
+        z: frames[frames.length - 1].pose.z,
+      },
+      magnitude: Math.max(effectiveCollision.penetration || 0.02, 0.02),
+      explanation: `在 Direct Challenge 模式下沿直线前往 ${tgtText} 时，${effectiveCollision.bodyPart || '机身'} 与障碍物 ${effectiveCollision.obstacleName} 发生碰撞，机器人已于安全接触前停止并取消剩余轨迹，目标不可达。`,
+      recommendation: `切换至 Safe Navigation（安全绕行）模式由 A* 规划绕障路线，或将目标点移至 ${effectiveCollision.obstacleName} 之前。`,
+    });
+  }
+
   // Sandy beach intentional visual slip note (informational low check if smooth)
   const categories = {
     groundContact: Math.round(clamp(100 - groundPenalty, 0, 100)),
@@ -722,6 +968,8 @@ export function evaluateMotionSequence({
     envId,
     envLabel: envMeta ? `${envMeta.en} · ${envMeta.zh}` : envId,
     modeLabel: envMeta ? `${envMeta.modeEn} · ${envMeta.modeZh}` : '',
+    movementMode,
+    collisionEvent: effectiveCollision,
     overallScore,
     status: statusFromScore(overallScore),
     hasCritical,
@@ -739,6 +987,8 @@ export function evaluateMotionSequence({
       },
       detoured: !!motion.detoured,
       avoidedNames: motion.avoidedNames || [],
+      targetReached: !effectiveCollision,
+      movementMode,
     },
     limitations: [
       'GLB 模型不包含质量分布、转动惯量、地面摩擦系数及电机力矩极限，稳定度与关节限位均为几何近似指标。',
@@ -748,12 +998,20 @@ export function evaluateMotionSequence({
 }
 
 export function generateLocalExplanation(report) {
-  const { envLabel, overallScore, status, issues, stats, categories, framesSummary } = report;
+  const { envLabel, overallScore, status, issues, stats, categories, framesSummary, movementMode, collisionEvent } = report;
+  const modeZh = movementMode === 'direct-challenge' ? 'Direct Challenge（直接挑战）' : 'Safe Navigation（安全绕行）';
 
   const summaryParts = [
-    `在「${envLabel}」环境中，本段历时 ${stats.duration.toFixed(2)} s 的运动序列获得 ${overallScore}/100（${status.zh} · ${status.en}）。`,
+    `在「${envLabel}」环境及 ${modeZh} 模式下，本段历时 ${stats.duration.toFixed(2)} s 的运动序列获得 ${overallScore}/100（${status.zh} · ${status.en}）。`,
   ];
-  if (issues.length === 0) {
+  if (collisionEvent) {
+    const tgtStr = collisionEvent.target
+      ? `(${collisionEvent.target.x.toFixed(2)}, ${collisionEvent.target.z.toFixed(2)})`
+      : '目标点';
+    summaryParts.push(
+      `直行轨迹在 t = ${(collisionEvent.contactTime ?? collisionEvent.stopTime ?? 0).toFixed(2)} s 被 ${collisionEvent.obstacleName} 物理阻挡（${collisionEvent.bodyPart} 接触），机器人已原地中止并取消剩余轨迹，${tgtStr} 未到达。`,
+    );
+  } else if (issues.length === 0) {
     summaryParts.push(
       `全序列共采样 ${stats.sampleCount} 帧，未检测到明显地面穿模、悬空失真或障碍物碰撞。最大局部坡度为 ${stats.maxSlopeDeg.toFixed(1)}°，最大机身倾角 ${stats.maxTiltDeg.toFixed(1)}°。`,
     );
@@ -765,7 +1023,9 @@ export function generateLocalExplanation(report) {
   }
 
   let terrainNotes = '';
-  switch (report.envId) {
+  if (collisionEvent) {
+    terrainNotes = `Direct Challenge 未启用 A* 绕障规划，障碍物 ${collisionEvent.obstacleName} 直接阻挡了通往目标的路径，连续轨迹检测在碰撞前触发物理制动并取消剩余航程（目标不可达）。`;
+  } else switch (report.envId) {
     case 'flat-ground':
       terrainNotes = `平地基准测试下，双轮贴地评分 ${categories.groundContact}/100，运动连续性 ${categories.motionContinuity}/100；最大移动速度 ${stats.maxSpeedMps.toFixed(2)} m/s。`;
       break;
@@ -773,7 +1033,7 @@ export function generateLocalExplanation(report) {
       terrainNotes = `起伏山地最大坡度 ${stats.maxSlopeDeg.toFixed(1)}°（平均 ${stats.avgSlopeDeg.toFixed(1)}°），最大机身俯仰 ${stats.maxPitchDeg.toFixed(1)}°、侧倾 ${stats.maxBankDeg.toFixed(1)}°。${categories.terrainAdaptation >= 85 ? '机身姿态与左右腿差动补偿整体跟随坡面变化。' : '建议在陡坡过渡段降低速度并增大姿态平滑幅度。'}`;
       break;
     case 'obstacle-park':
-      terrainNotes = `${framesSummary.detoured ? `路径规划已自动绕行障碍物（${framesSummary.avoidedNames.join(', ') || 'Obstacle_*'}）。` : '当前轨迹未触发绕行。'}最小障碍净距 ${Number.isFinite(stats.minObstacleDistM) ? (stats.minObstacleDistM * 100).toFixed(1) + ' cm' : '无障碍'}，已忽略 Decor_* 装饰物。`;
+      terrainNotes = `${movementMode === 'direct-challenge' ? 'Direct Challenge 模式下沿直线直接抵达无遮挡目标，未发生障碍碰撞。' : framesSummary.detoured ? `Safe Navigation 路径规划已自动绕行障碍物（${framesSummary.avoidedNames.join(', ') || 'Obstacle_*'}）。` : '当前轨迹未触发绕行。'}最小障碍净距 ${Number.isFinite(stats.minObstacleDistM) ? (stats.minObstacleDistM * 100).toFixed(1) + ' cm' : '无障碍'}，已忽略 Decor_* 装饰物。`;
       break;
     case 'sandy-beach':
       terrainNotes = `松软沙面模式下最大速度限制在 ${stats.maxSpeedMps.toFixed(2)} m/s，最大侧倾 ${stats.maxBankDeg.toFixed(1)}°，包含简化的轮地视觉滑移与微下沉效果（非真实颗粒沙土物理）。`;
@@ -823,6 +1083,8 @@ export async function requestAiInterpretation(report) {
     envId: report.envId,
     envLabel: report.envLabel,
     modeLabel: report.modeLabel,
+    movementMode: report.movementMode || 'safe-navigation',
+    collisionEvent: report.collisionEvent || null,
     overallScore: report.overallScore,
     status: report.status,
     categories: report.categories,

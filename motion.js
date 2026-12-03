@@ -1,4 +1,10 @@
 import { Euler, Quaternion, Vector3 } from 'three';
+import {
+  ROBOT_CAPABILITIES,
+  buildOverheadCrouchEnvelope,
+  evaluateCrouchStateAtTime,
+  buildSteppedPlazaMotion,
+} from './tasks.js';
 
 const radius = .05;
 const halfWidth = .009;
@@ -50,11 +56,11 @@ const ENV_MOTION_PARAMS = {
   'urban-sidewalk': {
     speedScale: 0.90,
     bankScale: 0.85,
-    extraCrouch: 0.002,
+    extraCrouch: 0.003,
     slipRatio: 1.0,
     sinkOffset: 0,
-    slopeAdapt: false,
-    stepAdapt: true,
+    slopeAdapt: true,
+    stepAdapt: false,
   },
 };
 
@@ -109,13 +115,28 @@ export function makeArc(start, x, z, config = {}) {
   };
 }
 
-export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'flat-ground') {
+export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'flat-ground', options = {}) {
   const cfg = ENV_MOTION_PARAMS[envId] || ENV_MOTION_PARAMS['flat-ground'];
   const list = Array.isArray(waypoints) && waypoints.length ? waypoints : [];
   if (list.length === 0) return null;
+  const autoCrouch = options.autoCrouch !== false;
 
-  // Single arc on flat ground preserves original motion 1:1
+  // On flat-ground, check if direct single-target path crosses the East Plaza stairs
   if (list.length === 1 && envId === 'flat-ground') {
+    const stepped = buildSteppedPlazaMotion({
+      start,
+      targetX: list[0].x,
+      targetZ: list[0].z,
+      envManager,
+      envId,
+      makeArcFn: makeArc,
+    });
+    if (stepped) return stepped;
+  }
+
+  // Single arc on flat ground preserves original motion 1:1 unless overhead crouch portal applies
+  const hasOverheadObstacles = !!envManager?.obstacles?.some((o) => o.overhead);
+  if (list.length === 1 && envId === 'flat-ground' && !hasOverheadObstacles) {
     return makeArc(start, list[0].x, list[0].z);
   }
 
@@ -166,12 +187,14 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
       if (t <= startT + s.duration || i === segments.length - 1) {
         const localT = clamp(t - startT, 0, s.duration);
         const pose = s.sample(localT);
-        // Keep stance engaged across internal waypoint transitions
+        // Keep stance and crouch smoothly engaged across internal waypoint transitions
         const overallP = clamp(t / totalDuration, 0, 1);
         const overallStance = Math.sin(Math.PI * overallP) ** 2;
+        const minEng = overallStance * 0.85;
         return {
           ...pose,
-          stance: Math.max(pose.stance, overallStance * 0.85),
+          crouch: Math.max(pose.crouch, (0.011 + (cfg.extraCrouch ?? 0)) * minEng),
+          stance: Math.max(pose.stance, minEng),
           direction: s.direction,
         };
       }
@@ -179,21 +202,70 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
     return { ...segments[segments.length - 1].sample(segments[segments.length - 1].duration), direction: 1 };
   }
 
-  // If no terrain manager or flat ground, return directly without terrain profile overhead
-  if (!envManager || envId === 'flat-ground') {
+  // Scan trajectory against overhead beams for Safe crouch-pass adaptation
+  const overheadSampleCount = clamp(Math.ceil(totalLength / 0.055), 48, 180);
+  const overheadScan = [];
+  for (let i = 0; i < overheadSampleCount; i++) {
+    const t = (i / (overheadSampleCount - 1)) * totalDuration;
+    const base = sampleBase(t);
+    overheadScan.push({ t, x: base.x, z: base.z, yaw: base.yaw });
+  }
+  const crouchEnv = buildOverheadCrouchEnvelope({
+    samples: overheadScan,
+    totalDuration,
+    envManager,
+    autoAdapt: autoCrouch,
+  });
+
+  // If no terrain manager or flat ground without active crouch intervals, return clean base trajectory
+  if (!envManager || (envId === 'flat-ground' && crouchEnv.intervals.length === 0)) {
+    if (list.length === 1 && envId === 'flat-ground') {
+      return makeArc(start, list[0].x, list[0].z);
+    }
     return {
       at,
       duration: totalDuration,
+      length: totalLength,
       direction: segments[0].direction,
       waypoints: list,
       sample: sampleBase,
     };
   }
 
+  if (envId === 'flat-ground' && crouchEnv.intervals.length > 0) {
+    return {
+      at,
+      duration: totalDuration,
+      length: totalLength,
+      direction: segments[0].direction,
+      waypoints: list,
+      crouchIntervals: crouchEnv.intervals,
+      sample(time) {
+        const base = sampleBase(time);
+        const cs = evaluateCrouchStateAtTime(clamp(time, 0, totalDuration), crouchEnv.intervals);
+        const crouchVal = cs.extraCrouch > 0
+          ? clamp(Math.max(base.crouch, cs.extraCrouch), 0, ROBOT_CAPABILITIES.maxValidCrouchDropM)
+          : base.crouch;
+        const p = totalDuration > 1e-6 ? clamp(time / totalDuration, 0, 1) : 0;
+        const actionState = cs.actionState || (p < 0.12 ? 'Approaching' : 'Walking');
+        return {
+          ...base,
+          groundY: 0,
+          bodyPitch: base.bodyPitch * cs.pitchScale,
+          crouch: crouchVal,
+          stance: Math.max(base.stance, cs.extraCrouch > 0 ? 0.85 : 0),
+          actionState,
+          robotTopY: ROBOT_CAPABILITIES.standingTopHeightM - crouchVal,
+        };
+      },
+    };
+  }
+
   // Pre-sample terrain height, wheel contacts, normal slope, and step transitions
   // along the trajectory so both live playback and timeline scrubbing are smooth and deterministic.
-  const N = 65;
-  const includeSteppable = envId === 'urban-sidewalk' || envId === 'obstacle-park';
+  const N = clamp(Math.ceil(totalLength / 0.055), 65, 220);
+  const includeSteppable =
+    envId === 'urban-sidewalk' || envId === 'obstacle-park' || envId === 'flat-ground';
   const rawSamples = [];
   for (let i = 0; i < N; i++) {
     const t = (i / (N - 1)) * totalDuration;
@@ -245,21 +317,25 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
         const diff = Math.abs(rawSamples[bIdx].cTerrain.height - rawSamples[aIdx].cTerrain.height);
         if (diff > stepDelta) stepDelta = diff;
       }
+      const lrDiff = Math.abs((avgLH - avgRH) / wSum);
+      if (lrDiff > stepDelta) stepDelta = lrDiff;
     }
 
     const nLen = Math.hypot(nx, ny, nz) || 1;
     const cur = rawSamples[idx];
-    const wheelAvg = (avgLH + avgRH) / (2 * wSum);
-    const groundY = cfg.stepAdapt ? avgH / wSum : wheelAvg;
+    const leftAvgY = avgLH / wSum;
+    const rightAvgY = avgRH / wSum;
+    const wheelAvg = (leftAvgY + rightAvgY) * 0.5;
+    const groundY = cfg.stepAdapt ? Math.min(leftAvgY, rightAvgY) : wheelAvg;
 
     return {
       groundY: groundY + cfg.sinkOffset,
-      leftY: avgLH / wSum,
-      rightY: avgRH / wSum,
+      leftY: leftAvgY,
+      rightY: rightAvgY,
       nx: nx / nLen,
       ny: ny / nLen,
       nz: nz / nLen,
-      stepActivity: cfg.stepAdapt ? clamp((stepDelta - 0.015) / 0.075, 0, 1) : 0,
+      stepActivity: cfg.stepAdapt ? clamp((stepDelta - 0.007) / 0.025, 0, 1) : 0,
       slopeDeg: cur.cTerrain.slopeDeg,
       walkable: cur.cTerrain.walkable,
     };
@@ -281,17 +357,21 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
       ny: lerp(p0.ny, p1.ny),
       nz: lerp(p0.nz, p1.nz),
       stepActivity: lerp(p0.stepActivity, p1.stepActivity),
+      slopeDeg: lerp(p0.slopeDeg, p1.slopeDeg),
     };
   }
 
   return {
     at,
     duration: totalDuration,
+    length: totalLength,
     direction: segments[0].direction,
     waypoints: list,
+    crouchIntervals: crouchEnv.intervals,
     sample(time) {
       const base = sampleBase(time);
       const prof = interpolateProfile(time);
+      const cs = evaluateCrouchStateAtTime(clamp(time, 0, totalDuration), crouchEnv.intervals);
       const sinY = Math.sin(base.yaw);
       const cosY = Math.cos(base.yaw);
 
@@ -301,8 +381,8 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
       let clearanceRight = 0;
       let stepCrouch = 0;
 
+      const fwdDot = clamp(prof.nx * sinY + prof.nz * cosY, -0.45, 0.45);
       if (cfg.slopeAdapt) {
-        const fwdDot = clamp(prof.nx * sinY + prof.nz * cosY, -0.45, 0.45);
         const rightDot = clamp(prof.nx * cosY - prof.nz * sinY, -0.45, 0.45);
         terrainPitch = clamp(Math.asin(fwdDot) * 0.65, -0.24, 0.24);
         terrainRoll = clamp(-Math.asin(rightDot) * 0.42, -0.16, 0.16);
@@ -311,23 +391,39 @@ export function makeEnvironmentMotion(start, waypoints, envManager, envId = 'fla
         clearanceRight = clamp(prof.rightY - wheelMid, -0.055, 0.055);
       }
 
-      if (cfg.stepAdapt && prof.stepActivity > 0.01) {
-        const lift = 0.042 * prof.stepActivity;
-        stepCrouch = 0.014 * prof.stepActivity;
-        clearanceLeft += lift;
-        clearanceRight += lift;
+      if (cfg.stepAdapt) {
+        clearanceLeft = clamp(prof.leftY - prof.groundY, 0, ROBOT_CAPABILITIES.maxFeasibleSingleStepM);
+        clearanceRight = clamp(prof.rightY - prof.groundY, 0, ROBOT_CAPABILITIES.maxFeasibleSingleStepM);
+        if (prof.stepActivity > 0.01) {
+          stepCrouch = 0.010 * prof.stepActivity;
+        }
+      }
+
+      const rawCrouch = cs.extraCrouch > 0
+        ? clamp(Math.max(base.crouch + stepCrouch, cs.extraCrouch), 0, ROBOT_CAPABILITIES.maxValidCrouchDropM)
+        : base.crouch + stepCrouch;
+
+      let actionState = 'Walking';
+      if (cs.actionState) {
+        actionState = cs.actionState;
+      } else if (cfg.stepAdapt && prof.stepActivity > 0.18) {
+        actionState = 'Climbing Step';
+      } else if (cfg.slopeAdapt && prof.slopeDeg > 4.0) {
+        actionState = fwdDot > 0.04 ? 'Descending Ramp' : 'Climbing Slope';
       }
 
       return {
         ...base,
         groundY: prof.groundY,
-        bodyPitch: clamp(base.bodyPitch + terrainPitch, -0.28, 0.28),
+        bodyPitch: clamp((base.bodyPitch + terrainPitch) * cs.pitchScale, -0.28, 0.28),
         bank: clamp(base.bank + terrainRoll, -0.20, 0.20),
-        crouch: base.crouch + stepCrouch,
+        crouch: rawCrouch,
         clearanceLeft,
         clearanceRight,
         stepActivity: prof.stepActivity,
         slipRatio: cfg.slipRatio,
+        actionState,
+        robotTopY: prof.groundY + ROBOT_CAPABILITIES.standingTopHeightM - rawCrouch,
       };
     },
   };

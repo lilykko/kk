@@ -1,70 +1,257 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roadrunner · Robot Motion Studio</title><link rel="stylesheet" href="studio.css">
-<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js","three/addons/":"./vendor/addons/"}}</script></head>
-<body><main>
-<header><div><div class="eyebrow">ROADRUNNER / MULTI-ENV</div><h1>Robot Motion Studio</h1><p>轮腿机器人 · 多环境移动交互演示</p></div><div class="badge"><i></i><span id="status" role="status">加载模型中</span></div></header>
-<div class="layout">
-<section class="viewer" aria-label="机器人三维预览"><div class="vhead"><strong>01 · 场景预览</strong><div class="vhead-actions"><span class="mode-chip" id="hud-mode">标准模式</span><span class="slope-chip" id="hud-slope"><svg viewBox="0 0 18 12" aria-hidden="true"><line id="slope-bar" x1="2" y1="6" x2="16" y2="6" stroke="#125ac5" stroke-width="2" stroke-linecap="round"/></svg><span id="hud-slope-val">0.0°</span></span><button id="view">重置视角</button></div></div><div id="scene" aria-label="点击地面设定目标，拖拽旋转视角"></div><div class="hint">点击地面设定目标 · 拖拽旋转 · 滚轮缩放</div><div id="failure" hidden></div></section>
-<aside>
-<section class="panel"><div class="eyebrow">01 / ENVIRONMENT</div><h2>环境选择</h2>
-<div id="env-list" class="env-list" role="radiogroup" aria-label="仿真环境选择"></div>
-</section>
-<section class="panel"><div class="eyebrow">02 / ACTION</div><h2>移动到目标</h2><p>点击网格或输入坐标。机器人沿弧线滚动，髋膝随转向和起停调整。</p>
-<form id="target"><div class="coords"><label>X · 米<input id="x" type="number" min="-1.35" max="1.35" step="0.01" value="0.45" required></label><label>Z · 米<input id="z" type="number" min="-1.35" max="1.35" step="0.01" value="0.65" required></label></div>
-<button class="primary" id="go" disabled>生成并播放</button></form><button class="wide" id="reset" disabled>复位到原点</button></section>
-<section class="panel"><div class="eyebrow">03 / TELEMETRY</div><h2>运动反馈</h2>
-<dl><div><dt>当前环境</dt><dd id="env-name">平整地面</dd></div><div><dt>适应模式</dt><dd id="adapt-mode">标准模式</dd></div><div><dt>当前位置</dt><dd id="pos">—</dd></div><div><dt>地面高度</dt><dd id="ground-height">—</dd></div><div><dt>局部坡度</dt><dd id="local-slope">—</dd></div><div><dt>最近障碍物距离</dt><dd id="nearest-obstacle">—</dd></div><div><dt>机身航向</dt><dd id="yaw">—</dd></div><div><dt>左 / 右轮累计转角</dt><dd id="wheels">—</dd></div><div><dt>左 / 右膝角</dt><dd id="knees">—</dd></div><div><dt>机身侧倾</dt><dd id="bank">—</dd></div><div><dt>地面状态</dt><dd id="contact">—</dd></div></dl>
-<p class="note">网页用关节运动学保持双轮贴地。目标在身后时，模型会倒车入弯。</p></section>
-</aside></div>
-<footer><button id="play" disabled>播放</button><label class="sr" for="time">播放进度</label><div class="timeline-wrap"><input type="range" id="time" min="0" max="1" step="0.001" value="0" disabled><div id="timeline-markers" aria-label="时间轴问题标记"></div></div><output id="clock">0.00 / 0.00 s</output><span class="timeline">04 / TIMELINE</span></footer>
-<section class="panel critic-section" id="critic-section" aria-label="AI Motion Critic 运动真实性评估">
-<div class="critic-head">
-  <div>
-    <div class="eyebrow">05 / AI MOTION CRITIC</div>
-    <h2>AI Motion Critic · 运动真实性与物理一致性评估</h2>
-  </div>
-  <div class="critic-actions">
-    <label class="live-toggle"><input type="checkbox" id="live-monitor"><span>实时监测</span></label>
-    <span class="live-pill" id="live-status" hidden>实时监测待机</span>
-    <button type="button" id="clear-issue" hidden>清除标注</button>
-    <button type="button" class="primary critic-btn" id="analyze-motion" disabled>Analyze Current Motion · 分析当前运动</button>
-  </div>
-</div>
-<div class="critic-overview" id="critic-overview">
-  <div class="score-box">
-    <div class="score-val" id="critic-score">—</div>
-    <div class="score-meta">
-      <span class="status-tag" id="critic-status">等待分析运动序列</span>
-      <span class="critic-sub" id="critic-meta">请先生成一段轨迹并点击「Analyze Current Motion」</span>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Roadrunner · Robot Motion Studio</title>
+  <meta name="description" content="Roadrunner 轮腿机器人多环境运动仿真、碰撞测试、环境任务与物理运动评估演示平台。">
+  <link rel="stylesheet" href="studio.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three.module.min.js","three/addons/":"./vendor/addons/"}}</script>
+</head>
+<body>
+  <main class="app-shell">
+    <header class="app-header">
+      <div class="header-brand">
+        <div class="eyebrow">Roadrunner · Multi-Environment Simulation</div>
+        <div class="header-title-row">
+          <h1>Robot Motion Studio</h1>
+          <p class="header-sub">步骤：① 选环境 → ② 选任务或点地面目标 → ③ 选导航模式并运行 → ④ 评估与对比</p>
+        </div>
+      </div>
+      <div class="badge state-ready" id="status-badge" aria-live="polite">
+        <span class="status-label">状态</span>
+        <span id="status" role="status">加载模型中</span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <div class="stage-col">
+        <section class="viewer" aria-label="机器人三维预览">
+          <div class="vhead">
+            <strong>场景预览 · 3D Viewport</strong>
+            <div class="vhead-actions">
+              <span class="mode-chip" id="hud-mode">标准模式</span>
+              <span class="slope-chip" id="hud-slope" title="当前局部地形坡度">
+                <svg viewBox="0 0 18 12" aria-hidden="true">
+                  <line id="slope-bar" x1="2" y1="6" x2="16" y2="6" stroke="#125ac5" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+                <span id="hud-slope-val">0.0°</span>
+              </span>
+              <button type="button" id="view">重置视角</button>
+            </div>
+          </div>
+          <div id="scene" aria-label="点击地面设定目标，拖拽旋转视角"></div>
+          <div class="hint">左键点击地面设定目标 · 拖拽旋转 · 滚轮缩放</div>
+          <div id="failure" hidden></div>
+        </section>
+
+        <footer class="timeline-bar" aria-label="运动时间轴控制">
+          <button type="button" id="play" disabled title="请先运行任务或点击地面设定目标">播放</button>
+          <button type="button" id="stop-run" class="stop-btn" disabled title="运行或暂停中可点击手动中止">停止</button>
+          <label class="sr" for="time">播放进度</label>
+          <div class="timeline-wrap">
+            <input type="range" id="time" min="0" max="1" step="0.001" value="0" disabled>
+            <div id="timeline-markers" aria-label="时间轴问题标记"></div>
+          </div>
+          <output id="clock">0.00 / 0.00 s</output>
+          <span class="timeline">时间轴</span>
+        </footer>
+      </div>
+
+      <aside class="control-rail">
+        <section class="panel env-panel">
+          <div class="panel-head">
+            <span class="eyebrow">01 · Environment</span>
+            <h2>环境选择</h2>
+          </div>
+          <div id="env-list" class="env-list" role="radiogroup" aria-label="仿真环境选择"></div>
+        </section>
+
+        <section class="panel action-panel">
+          <div class="panel-head">
+            <span class="eyebrow">02 · Action</span>
+            <h2>移动到目标</h2>
+          </div>
+          <p class="panel-lead">点击地面或输入坐标生成轨迹，髋膝随地形坡度、转向与起停实时响应。</p>
+
+          <div class="nav-mode-switch" role="radiogroup" aria-label="运动规划模式">
+            <button type="button" class="nav-mode-btn active" data-nav-mode="safe-navigation" role="radio" aria-checked="true">
+              Safe Navigation
+              <span>安全绕行</span>
+            </button>
+            <button type="button" class="nav-mode-btn" data-nav-mode="direct-challenge" role="radio" aria-checked="false">
+              Direct Challenge
+              <span>直接挑战</span>
+            </button>
+          </div>
+          <p class="nav-mode-hint" id="nav-mode-hint">Safe Navigation：自动规划绕障路线前往目标。</p>
+
+          <div class="task-row">
+            <label for="task-select">
+              环境任务 · Environment Task
+              <select id="task-select" aria-label="环境运动任务选择"></select>
+            </label>
+            <button type="button" id="run-task" disabled>Run Task</button>
+          </div>
+
+          <div class="task-box" id="task-box">
+            <div class="task-head">
+              <span id="task-status" class="task-pill ready">Ready</span>
+              <span id="task-action" class="task-action-txt">Standing</span>
+            </div>
+            <div id="task-detail" class="task-detail">自由探索模式：站立高度 43.0 cm，最小有效蹲高 39.8 cm，单级台阶极限 3.2 cm。</div>
+          </div>
+
+          <form id="target">
+            <div class="coords">
+              <label for="x">X · 米
+                <input id="x" type="number" min="-1.35" max="1.35" step="0.01" value="0.45" required>
+              </label>
+              <label for="z">Z · 米
+                <input id="z" type="number" min="-1.35" max="1.35" step="0.01" value="0.65" required>
+              </label>
+            </div>
+            <div class="action-cta-row">
+              <button type="submit" class="primary" id="go" disabled title="从当前位置规划并运行至设定坐标 (X, Z)">生成并播放</button>
+              <button type="button" class="secondary-reset" id="reset" disabled title="复位机器人至原点并清除当前轨迹（保留评估历史）">复位原点</button>
+            </div>
+          </form>
+        </section>
+      </aside>
     </div>
-  </div>
-  <div class="overview-stats">
-    <div><span>当前环境</span><strong id="critic-env">—</strong></div>
-    <div><span>分析时长</span><strong id="critic-duration">—</strong></div>
-    <div><span>检测问题数</span><strong id="critic-issue-count">—</strong></div>
-    <div><span>物理验证引擎</span><strong>本地几何与运动学计算</strong></div>
-  </div>
-</div>
-<div class="critic-grid">
-  <div class="critic-col">
-    <h3>分项评分 (0–100)</h3>
-    <div class="cat-list" id="critic-categories">
-      <p class="critic-empty">尚未运行物理验证。</p>
-    </div>
-    <h3 class="mt-gap">检测到的问题 (点击定位时间轴与 3D 场景)</h3>
-    <div class="issue-list" id="critic-issues">
-      <p class="critic-empty">暂无检测报告。</p>
-    </div>
-  </div>
-  <div class="critic-col">
-    <div class="ai-head">
-      <h3>评估解释与改进建议</h3>
-      <span class="source-badge" id="critic-source">未生成</span>
-    </div>
-    <div class="ai-body" id="critic-ai">
-      <p class="critic-empty">点击「Analyze Current Motion」后，将结合本地计算指标生成问题解析、地形建议与模型不确定性说明。</p>
-    </div>
-  </div>
-</div>
-<p class="note critic-disclaimer">说明：评估分值为原型阶段运动学与几何近似指标，不代表经完整刚体动力学验证的科学物理结论。</p>
-</section>
-</main><script type="module" src="studio.js"></script></body></html>
+
+    <section class="panel telemetry-panel" aria-label="运动反馈与实时遥测">
+      <div class="telemetry-head">
+        <div class="telemetry-title-group">
+          <span class="eyebrow">03 · Telemetry</span>
+          <h2>运动反馈与实时遥测</h2>
+        </div>
+        <p class="note">关节运动学保持双轮贴地；目标位于身后时，机器人自动倒车入弯。</p>
+      </div>
+
+      <dl class="telemetry-grid">
+        <div><dt>当前环境</dt><dd id="env-name">平整地面</dd></div>
+        <div><dt>运动模式</dt><dd id="nav-mode-val">Safe Navigation</dd></div>
+        <div><dt>动作状态</dt><dd id="action-state">Standing</dd></div>
+        <div><dt>机身顶高</dt><dd id="robot-top-y">43.0 cm</dd></div>
+        <div><dt>适应模式</dt><dd id="adapt-mode">标准模式</dd></div>
+        <div><dt>当前位置</dt><dd id="pos">—</dd></div>
+        <div><dt>地面高度</dt><dd id="ground-height">—</dd></div>
+        <div><dt>局部坡度</dt><dd id="local-slope">—</dd></div>
+        <div><dt>最近障碍距</dt><dd id="nearest-obstacle">—</dd></div>
+        <div><dt>机身航向</dt><dd id="yaw">—</dd></div>
+        <div><dt>左 / 右轮转角</dt><dd id="wheels">—</dd></div>
+        <div><dt>左 / 右膝角</dt><dd id="knees">—</dd></div>
+        <div><dt>机身侧倾</dt><dd id="bank">—</dd></div>
+        <div><dt>地面接触</dt><dd id="contact">—</dd></div>
+      </dl>
+
+      <div class="collision-banner" id="collision-event-box" hidden></div>
+    </section>
+
+    <section class="panel critic-section" id="critic-section" aria-label="Motion Evaluation 运动评估与对比系统">
+      <div class="critic-head">
+        <div>
+          <div class="eyebrow">04 · Motion Evaluation</div>
+          <h2>Motion Evaluation · 运动物理评估与对比系统</h2>
+        </div>
+        <div class="critic-actions">
+          <label class="live-toggle"><input type="checkbox" id="live-monitor"><span>实时监测</span></label>
+          <span class="live-pill" id="live-status" hidden>实时监测待机</span>
+          <button type="button" id="clear-issue" hidden>清除标注</button>
+          <button type="button" class="primary critic-btn" id="analyze-motion" disabled title="请先生成或运行一段运动后再进行物理评估">Evaluate Motion · 评估运动</button>
+        </div>
+      </div>
+
+      <div class="eval-tabs" role="tablist" aria-label="评估系统视图切换">
+        <button type="button" class="eval-tab active" data-eval-tab="evaluation" role="tab" aria-selected="true">Evaluation · 运动评估</button>
+        <button type="button" class="eval-tab" data-eval-tab="history" role="tab" aria-selected="false">Run History · 历史记录 (<span id="eval-history-count">0</span>)</button>
+        <button type="button" class="eval-tab" data-eval-tab="compare" role="tab" aria-selected="false">Compare Runs · 对比分析</button>
+      </div>
+
+      <div id="eval-pane-evaluation" class="eval-pane" role="tabpanel">
+        <div class="critic-overview" id="critic-overview">
+          <div class="score-box">
+            <div class="score-val" id="critic-score">—</div>
+            <div class="score-meta">
+              <span class="status-tag" id="critic-status">等待评估运动序列</span>
+              <span class="critic-sub" id="critic-meta">请先执行一段运动并点击「Evaluate Motion · 评估运动」</span>
+              <span class="eval-formula" id="eval-formula">评分权重: 平滑 20% · 关节 15% · 接地 20% · 稳定(启发式) 20% · 地形 15% · 效率 10%</span>
+            </div>
+          </div>
+          <div class="overview-stats">
+            <div><span>当前环境 / 模式</span><strong id="critic-env">—</strong></div>
+            <div><span>时长 / 采样帧</span><strong id="critic-duration">—</strong></div>
+            <div><span>告警 / 问题数</span><strong id="critic-issue-count">—</strong></div>
+            <div><span>数据来源与方式</span><strong id="eval-telemetry-source">本地运动学与启发式仿真评估</strong></div>
+          </div>
+        </div>
+
+        <div class="eval-safety-box" id="eval-safety-box" hidden></div>
+        <div class="eval-critical-banner" id="eval-critical-banner" hidden></div>
+
+        <div class="critic-grid">
+          <div class="critic-col">
+            <h3>分项评分 (0–100 · Simulation / Heuristic)</h3>
+            <div class="cat-list" id="critic-categories">
+              <p class="critic-empty">尚未运行运动评估。</p>
+            </div>
+            <h3 class="mt-gap">告警与时间轴定位 (点击定位时间轴与 3D 场景)</h3>
+            <div class="issue-list" id="critic-issues">
+              <p class="critic-empty">暂无检测报告。</p>
+            </div>
+          </div>
+          <div class="critic-col">
+            <div class="ai-head">
+              <div>
+                <h3>AI Motion Analysis · 分析与改进建议</h3>
+                <span class="source-meta-line" id="critic-source">未生成 · 支持离线本地规则分析</span>
+              </div>
+              <button type="button" class="ai-req-btn" id="request-ai-btn" disabled>Request AI Analysis · AI 分析</button>
+            </div>
+            <div class="ai-body" id="critic-ai">
+              <p class="critic-empty">点击「Evaluate Motion」先在本地计算全部数值指标与规则分析；如需外部模型深层解析，可点击「Request AI Analysis」。</p>
+            </div>
+          </div>
+        </div>
+
+        <details class="eval-details" id="eval-metrics-details">
+          <summary>Metrics Details · 展开全部数值指标与数据源明细 (<span id="eval-metrics-count">0</span> 项)</summary>
+          <div class="metrics-table-wrap" id="eval-metrics-table">
+            <p class="critic-empty">尚未生成指标明细。</p>
+          </div>
+        </details>
+      </div>
+
+      <div id="eval-pane-history" class="eval-pane" role="tabpanel" hidden>
+        <div class="history-toolbar">
+          <p class="history-note">会话临时历史：记录保存在当前浏览器标签页内存中（无后端持久化），刷新或关闭页面后清除。</p>
+          <button type="button" id="clear-history-btn" disabled>清空历史</button>
+        </div>
+        <div class="history-list" id="eval-history-list">
+          <p class="critic-empty">暂无历史运行记录。完成运动评估后会自动存入此处。</p>
+        </div>
+      </div>
+
+      <div id="eval-pane-compare" class="eval-pane" role="tabpanel" hidden>
+        <div class="compare-controls">
+          <label for="compare-run-a">Run A (基准运行)
+            <select id="compare-run-a"><option value="">请先记录至少两次评估</option></select>
+          </label>
+          <label for="compare-run-b">Run B (对照运行)
+            <select id="compare-run-b"><option value="">请先记录至少两次评估</option></select>
+          </label>
+          <button type="button" class="primary compare-go-btn" id="run-compare-btn" disabled>Compare Runs · 开始对比</button>
+        </div>
+        <div id="compare-caveats" class="compare-caveats" hidden></div>
+        <div id="compare-result" class="compare-result">
+          <p class="critic-empty">执行并评估至少两段运动后，可在此对比综合评分、分项指标、碰撞情况、耗时与路径效率。</p>
+        </div>
+      </div>
+
+      <p class="note critic-disclaimer">说明：本模块为仿真启发式评估（Simulation-Based / Heuristic Evaluation），不包含刚体质量矩阵、真实电机力矩或实验摩擦测量，不代表真实硬件物理验证结论。</p>
+    </section>
+  </main>
+  <script type="module" src="studio.js"></script>
+</body>
+</html>
